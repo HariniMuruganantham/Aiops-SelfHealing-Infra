@@ -14,6 +14,7 @@ from collections import deque
 from datetime import datetime, timezone
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -96,12 +97,20 @@ N_FEATURES = 5   # added health as explicit feature
 
 
 class AnomalyDetector:
+    # Number of consecutive over-threshold ticks required before an anomaly
+    # is "confirmed" and allowed to trigger remediation. Raw single-tick
+    # spikes are still reported to the UI (is_anomaly) but are not enough
+    # on their own to reboot/scale/circuit-break a service — this guards
+    # against a noisy metric or a transient scrape causing a false heal.
+    CONFIRM_TICKS = 2
+
     def __init__(self):
-        self.history       = deque(maxlen=SEQ_LEN * 2)
-        self.threshold     = 0.06
-        self.trained       = False
-        self.baseline_mean = None
-        self.baseline_std  = None
+        self.history              = deque(maxlen=SEQ_LEN * 2)
+        self.threshold            = 0.06
+        self.trained              = False
+        self.baseline_mean        = None
+        self.baseline_std         = None
+        self.consecutive_over     = 0
         raw          = np.array([np.exp(i / SEQ_LEN) for i in range(SEQ_LEN)])
         self.weights = raw / raw.sum()
 
@@ -122,16 +131,28 @@ class AnomalyDetector:
         self.trained       = True
         print(f"Detector trained on {len(snapshots)} real metric snapshots.")
 
-    def detect(self, snap: dict) -> tuple[bool, float, dict]:
-        """Returns (is_anomaly, score, per_feature_scores)."""
+    def detect(self, snap: dict) -> tuple[bool, bool, float, dict]:
+        """Returns (is_anomaly, confirmed, score, per_feature_scores).
+
+        is_anomaly  — this single tick's weighted error is over threshold.
+        confirmed   — is_anomaly has now held for CONFIRM_TICKS consecutive
+                      ticks in a row; only a confirmed anomaly should be
+                      allowed to trigger remediation, since a lone spike is
+                      often scrape jitter rather than genuine degradation.
+        """
         self.history.append(self._features(snap))
         if not self.trained or len(self.history) < SEQ_LEN:
-            return False, 0.0, {}
+            self.consecutive_over = 0
+            return False, False, 0.0, {}
 
         seq      = np.array(list(self.history)[-SEQ_LEN:])
         seq_norm = (seq - self.baseline_mean) / self.baseline_std
         per_step = np.mean(seq_norm ** 2, axis=1)
         error    = float(np.dot(self.weights, per_step))
+        is_anomaly = error > self.threshold
+
+        self.consecutive_over = self.consecutive_over + 1 if is_anomaly else 0
+        confirmed = self.consecutive_over >= self.CONFIRM_TICKS
 
         # Per-feature contribution for UI
         last_norm      = seq_norm[-1]
@@ -142,7 +163,7 @@ class AnomalyDetector:
             "response_time": round(float(last_norm[3] ** 2), 4),
             "degradation":   round(float(last_norm[4] ** 2), 4),
         }
-        return error > self.threshold, round(error, 6), feature_scores
+        return is_anomaly, confirmed, round(error, 6), feature_scores
 
 
 # ── EC2 remediation via LocalStack ─────────────────────────────────────────
@@ -214,12 +235,23 @@ class EC2Remediator:
 
         except Exception as e:
             result["result"] = f"error: {str(e)}"
-            print(f"[HEAL ERROR] {service}: {e}")
+            METRICS["heal_failures_total"] += 1
+            print(f"[HEAL ERROR] {service}: {e} — instance left unhealed, "
+                  f"cooldown still applied to avoid retry-storming a broken action")
 
+        # Always release the active-lock, success or failure, so a failed
+        # heal doesn't permanently block future remediation attempts on
+        # this service (the cooldown above still rate-limits retries).
         self.active.pop(service, None)
         return result
 
-    async def auto_remediate(self, snapshot: dict) -> list:
+    async def auto_remediate(self, snapshot: dict, confirmed: bool) -> list:
+        if not confirmed:
+            # Raw single-tick anomaly only — do not act on it. Waiting for
+            # CONFIRM_TICKS consecutive over-threshold reads prevents a
+            # transient scrape or one-off jitter from rebooting a healthy
+            # instance.
+            return []
         tasks = []
         for name, metrics in snapshot.items():
             if (metrics["status"] in ("degraded", "down")
@@ -240,6 +272,18 @@ remediator       = EC2Remediator()
 tick_count       = 0
 warmup_snapshots = []
 WARMUP_TICKS     = 20
+
+# ── Self-observability: metrics about HealGrid's own runtime health,     ──
+# ── separate from the metrics it collects about the services it watches ──
+METRICS = {
+    "ticks_total":              0,
+    "anomalies_detected_total": 0,   # raw, single-tick
+    "anomalies_confirmed_total": 0,  # persisted for CONFIRM_TICKS
+    "heals_triggered_total":    0,
+    "heal_failures_total":      0,
+    "ws_disconnects_total":     0,
+    "last_tick_duration_ms":    0.0,
+}
 
 
 @app.on_event("startup")
@@ -297,7 +341,8 @@ async def status():
             "registered": list(remediator.instance_map.keys())
         },
         "heal_history":  heal_history[-10:],
-        "tick":          tick_count
+        "tick":          tick_count,
+        "self_metrics":  METRICS
     }
 
 
@@ -308,6 +353,45 @@ def metrics_history():
         "ticks": list(metric_history),
         "count": len(metric_history)
     }
+
+
+@app.get("/metrics")
+def self_metrics():
+    """
+    Prometheus-style self-observability endpoint: metrics ABOUT HealGrid
+    itself (tick throughput, detector confirmations, heal outcomes), as
+    opposed to /services which reports metrics FROM the services HealGrid
+    watches. Monitoring the monitor — if the detector stalls or every heal
+    is failing, this is what would show it.
+    """
+    m = METRICS
+    lines = [
+        "# HELP healgrid_ticks_total Total metric-collection ticks processed",
+        "# TYPE healgrid_ticks_total counter",
+        f'healgrid_ticks_total {m["ticks_total"]}',
+        "# HELP healgrid_anomalies_detected_total Single-tick anomaly flags",
+        "# TYPE healgrid_anomalies_detected_total counter",
+        f'healgrid_anomalies_detected_total {m["anomalies_detected_total"]}',
+        "# HELP healgrid_anomalies_confirmed_total Anomalies persisted for CONFIRM_TICKS",
+        "# TYPE healgrid_anomalies_confirmed_total counter",
+        f'healgrid_anomalies_confirmed_total {m["anomalies_confirmed_total"]}',
+        "# HELP healgrid_heals_triggered_total Remediation actions triggered",
+        "# TYPE healgrid_heals_triggered_total counter",
+        f'healgrid_heals_triggered_total {m["heals_triggered_total"]}',
+        "# HELP healgrid_heal_failures_total Remediation actions that raised an error",
+        "# TYPE healgrid_heal_failures_total counter",
+        f'healgrid_heal_failures_total {m["heal_failures_total"]}',
+        "# HELP healgrid_ws_disconnects_total WebSocket stream disconnects",
+        "# TYPE healgrid_ws_disconnects_total counter",
+        f'healgrid_ws_disconnects_total {m["ws_disconnects_total"]}',
+        "# HELP healgrid_last_tick_duration_ms Wall time of the most recent tick",
+        "# TYPE healgrid_last_tick_duration_ms gauge",
+        f'healgrid_last_tick_duration_ms {m["last_tick_duration_ms"]}',
+        "# HELP healgrid_detector_trained Whether the anomaly detector has finished warmup",
+        "# TYPE healgrid_detector_trained gauge",
+        f'healgrid_detector_trained {1 if detector.trained else 0}',
+    ]
+    return PlainTextResponse("\n".join(lines) + "\n")
 
 
 @app.get("/topology")
@@ -455,7 +539,9 @@ async def metrics_ws(ws: WebSocket):
     await ws.accept()
     try:
         while True:
+            tick_start  = time.monotonic()
             tick_count += 1
+            METRICS["ticks_total"] += 1
             snapshot    = await collect_real_metrics()
 
             # Store in history for replay
@@ -473,6 +559,7 @@ async def metrics_ws(ws: WebSocket):
                     "tick":             tick_count,
                     "services":         snapshot,
                     "is_anomaly":       False,
+                    "confirmed":        False,
                     "lstm_error":       0.0,
                     "anomaly_threshold": detector.threshold,
                     "feature_scores":   {},
@@ -481,14 +568,21 @@ async def metrics_ws(ws: WebSocket):
                     "cooldowns":        {},
                     "status":           f"warming_up ({len(warmup_snapshots)}/{WARMUP_TICKS})"
                 })
+                METRICS["last_tick_duration_ms"] = round((time.monotonic() - tick_start) * 1000, 2)
                 await asyncio.sleep(1)
                 continue
 
-            is_anomaly, error, feature_scores = detector.detect(snapshot)
-
-            remediations = []
+            is_anomaly, confirmed, error, feature_scores = detector.detect(snapshot)
             if is_anomaly:
-                remediations = await remediator.auto_remediate(snapshot)
+                METRICS["anomalies_detected_total"] += 1
+            if confirmed:
+                METRICS["anomalies_confirmed_total"] += 1
+
+            # Only a *confirmed* (persisted) anomaly is allowed to trigger
+            # remediation — see AnomalyDetector.CONFIRM_TICKS.
+            remediations = await remediator.auto_remediate(snapshot, confirmed)
+            if remediations:
+                METRICS["heals_triggered_total"] += len(remediations)
                 for r in remediations:
                     heal_history.append(r)
                 if len(heal_history) > MAX_HEAL_LOG:
@@ -504,6 +598,7 @@ async def metrics_ws(ws: WebSocket):
                 "tick":              tick_count,
                 "services":          snapshot,
                 "is_anomaly":        is_anomaly,
+                "confirmed":         confirmed,
                 "lstm_error":        error,
                 "anomaly_threshold": detector.threshold,
                 "feature_scores":    feature_scores,
@@ -512,9 +607,10 @@ async def metrics_ws(ws: WebSocket):
                 "cooldowns":         cooldowns,
                 "status":            "live"
             })
+            METRICS["last_tick_duration_ms"] = round((time.monotonic() - tick_start) * 1000, 2)
             await asyncio.sleep(1)
 
     except WebSocketDisconnect:
-        pass
+        METRICS["ws_disconnects_total"] += 1
     except Exception as e:
         print(f"WebSocket error: {e}")

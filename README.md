@@ -63,7 +63,9 @@ All service health, anomaly scores, and remediation events stream to the React d
 | **Cloud Emulation** | LocalStack Pro (EC2, CloudWatch, SNS) |
 | **Streaming** | WebSocket — live metrics pushed every second |
 | **Containerisation** | Docker, Docker Compose |
-| **CI/CD** | GitHub Actions |
+| **Infrastructure as Code** | Terraform (LocalStack provider) |
+| **Testing** | pytest — anomaly detector unit tests |
+| **CI/CD** | GitHub Actions — runs tests + `terraform validate` on every push |
 
 ---
 
@@ -78,7 +80,10 @@ All service health, anomaly scores, and remediation events stream to the React d
 - **Chaos controls** — crash and recover buttons per service directly in the dashboard
 - **Remediation log** — timestamped log of every heal action with action type, service, EC2 call indicator, and result
 - **Metric history endpoint** — last 120 ticks stored server-side for chart replay
-- **LocalStack EC2 + SNS + CloudWatch** — EC2 instances registered at startup, CloudWatch alarms and SNS topic seeded via init script
+- **LocalStack EC2 + SNS + CloudWatch** — EC2 instances registered at startup, CloudWatch alarms and SNS topic seeded via Terraform or the legacy init script
+- **Confirmed-anomaly guard** — a single over-threshold tick is reported to the UI but never triggers remediation on its own; only after `CONFIRM_TICKS` (default 2) consecutive over-threshold ticks does HealGrid act, so a one-off scrape glitch can't reboot a healthy instance
+- **Self-observability `/metrics` endpoint** — Prometheus-style counters for HealGrid's own runtime (ticks processed, anomalies raised vs confirmed, heals triggered vs failed, WebSocket disconnects) — monitoring the monitor, not just the services it watches
+- **Unit-tested detection logic** — pytest suite exercises the anomaly detector against synthetic healthy/degraded snapshots, including the confirmation and recovery-reset behavior
 - **Multi-stage Docker builds** — non-root users, HEALTHCHECK on every container
 
 ---
@@ -93,7 +98,11 @@ The backend collects a 5-feature vector from all services every second:
 [ avg_cpu, avg_memory, avg_error_rate, avg_response_time/10000, avg_degradation ]
 ```
 
-Over 20 warm-up ticks it builds a baseline mean and standard deviation. Each subsequent tick gets z-score normalised against that baseline, passed through a 15-tick exponentially weighted window, and scored. Any score above the threshold (0.06) triggers anomaly detection.
+Over 20 warm-up ticks it builds a baseline mean and standard deviation. Each subsequent tick gets z-score normalised against that baseline, passed through a 15-tick exponentially weighted window, and scored. Any score above the threshold (0.06) flags a raw anomaly.
+
+### Confirmation Gate
+
+A raw anomaly is shown on the dashboard immediately, but **remediation only fires once the anomaly has held for `CONFIRM_TICKS` (2) consecutive ticks in a row**. This exists because a single noisy scrape (a slow HTTP round-trip, a GC pause) can look identical to genuine degradation for one tick — requiring persistence trades a couple seconds of detection latency for not rebooting a perfectly healthy instance. The raw vs. confirmed distinction is exposed separately over the WebSocket (`is_anomaly` vs `confirmed`) so the dashboard can show "investigating" before it shows "healing."
 
 ### Remediation Decision
 
@@ -113,6 +122,8 @@ Each service has a 90-second cooldown after a heal to prevent repeated triggers.
 HealGrid/
 ├── backend/
 │   ├── main.py               # FastAPI · AnomalyDetector · EC2Remediator · WebSocket stream
+│   ├── tests/
+│   │   └── test_anomaly_detector.py   # pytest — detection + confirmation-gate behavior
 │   ├── requirements.txt
 │   └── Dockerfile
 ├── frontend/
@@ -126,8 +137,14 @@ HealGrid/
 │   ├── auth/                 # Flask :5001 — /health /metrics /login /crash /recover
 │   ├── payment/              # Flask :5002 — /health /metrics /charge /crash /recover
 │   └── inventory/            # Flask :5003 — /health /metrics /stock /crash /recover
+├── terraform/
+│   ├── main.tf                # LocalStack provider + EC2/SNS/CloudWatch resources
+│   ├── variables.tf
+│   └── outputs.tf             # instance_ids map for wiring into the backend registry
 ├── scripts/
-│   └── init-aws.sh           # LocalStack bootstrap — EC2 instances, CloudWatch alarm, SNS topic, key pair
+│   └── init-aws.sh           # Legacy shell bootstrap (kept for quick local demos — see terraform/ for the IaC version)
+├── .github/workflows/
+│   └── ci.yml                 # pytest + terraform validate on every push/PR
 ├── docs/
 │   ├── Self-Healing-Arch.png
 │   └── screenshots/
@@ -218,6 +235,7 @@ docker compose down -v
 | `GET` | `/status` | Full system snapshot — services, detector state, heal history |
 | `GET` | `/services` | Live metrics from all 3 microservices |
 | `GET` | `/metrics/history` | Last 120 ticks of metric snapshots |
+| `GET` | `/metrics` | Prometheus-style **self**-observability — ticks, raw vs confirmed anomalies, heal successes/failures, WS disconnects |
 | `GET` | `/topology` | Service dependency graph (nodes + edges) |
 | `POST` | `/demo/crash/{service}` | Inject failure (degrades service for 60s) |
 | `POST` | `/demo/recover/{service}` | Manually recover a degraded service |
@@ -237,6 +255,30 @@ HealGrid uses LocalStack Pro to emulate AWS EC2, CloudWatch, and SNS locally. Th
 - Creates a CloudWatch alarm (`auth-svc-high-latency`) wired to the SNS topic
 
 All resources are visible in the [LocalStack web console](https://app.localstack.cloud) under Resource Browser.
+
+### Infrastructure as Code (Terraform alternative)
+
+`scripts/init-aws.sh` is kept because it's the fastest path to a working demo, but it's an imperative script (`|| true` guards, no state, no diff on re-run). The `terraform/` module does the same bootstrap declaratively:
+
+```bash
+cd terraform
+terraform init
+terraform apply    # points at LocalStack via the endpoints block in main.tf
+```
+
+`terraform plan` shows exactly what will change before it changes it, and `terraform destroy` gives clean teardown — the properties you'd actually want for anything beyond a local demo. CI runs `terraform validate` on every push.
+
+---
+
+## ✅ Testing
+
+```bash
+cd backend
+pip install -r requirements.txt
+pytest tests/ -v
+```
+
+The suite exercises `AnomalyDetector` directly (no Docker/LocalStack needed): it asserts the detector stays quiet on healthy traffic, flags injected degradation with error-rate/degradation as the dominant feature contributors, and — critically — proves a **single** noisy tick is *not* enough to confirm an anomaly, only `CONFIRM_TICKS` consecutive ones are. GitHub Actions runs this on every push and PR.
 
 ---
 
